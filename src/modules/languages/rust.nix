@@ -111,20 +111,32 @@ in
     };
 
     import = lib.mkOption {
-      type = lib.types.functionTo (lib.types.functionTo lib.types.package);
+      type = lib.types.functionTo (lib.types.functionTo lib.types.attrs);
       description = ''
         Import a Cargo project using cargo2nix.
 
         This function takes a path to a directory containing a Cargo.toml file
-        and returns a derivation that builds the Rust project using cargo2nix.
+        and returns either:
+        - For single-crate projects: a derivation that builds the Rust project
+        - For workspace projects: an attribute set with `workspaceMembers` and `allWorkspaceMembers`
 
-        Example usage:
+        Example usage for single crate:
         ```nix
         let
         mypackage = config.languages.rust.import ./path/to/cargo/project {};
         in {
         languages.rust.enable = true;
         packages = [ mypackage ];
+        }
+        ```
+
+        Example usage for workspace:
+        ```nix
+        let
+        workspace = config.languages.rust.import ./path/to/workspace {};
+        in {
+        languages.rust.enable = true;
+        packages = [ workspace.workspaceMembers.my-app.build ];
         }
         ```
       '';
@@ -137,15 +149,18 @@ in
         let
           crate2nixTools = pkgs.callPackage "${crate2nix}/tools.nix" { };
 
+          # Read Cargo.toml to determine if this is a workspace or single crate
+          cargoToml =
+            if builtins.pathExists (path + "/Cargo.toml")
+            then builtins.fromTOML (builtins.readFile (path + "/Cargo.toml"))
+            else { };
+
+          # Check if this is a workspace by looking for workspace.members
+          isWorkspace = cargoToml ? workspace && cargoToml.workspace ? members;
+
           # Try to infer package name from Cargo.toml or use directory name as fallback
           packageName = args.packageName or (
-            let
-              cargoToml =
-                if builtins.pathExists (path + "/Cargo.toml")
-                then builtins.fromTOML (builtins.readFile (path + "/Cargo.toml"))
-                else { };
-            in
-              cargoToml.package.name or (builtins.baseNameOf (builtins.toString path))
+            cargoToml.package.name or (builtins.baseNameOf (builtins.toString path))
           );
 
           # Use crate2nix IFD to auto-generate
@@ -153,8 +168,19 @@ in
             name = packageName;
             src = path;
           };
+
+          # Apply overrides if buildRustCrateForPkgs is provided
+          overriddenCargoNix = 
+            if args ? buildRustCrateForPkgs
+            then cargoNix.override { inherit (args) buildRustCrateForPkgs; }
+            else cargoNix;
         in
-        cargoNix.rootCrate.build.override args;
+        if isWorkspace then
+          # For workspaces, return the full structure for access to workspaceMembers
+          overriddenCargoNix
+        else
+          # For single crates, maintain backward compatibility by returning the build
+          overriddenCargoNix.rootCrate.build.override (builtins.removeAttrs args ["buildRustCrateForPkgs"]);
     }
     (
       {
